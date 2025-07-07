@@ -7,6 +7,9 @@
 (define-constant err-invalid-status (err u105))
 (define-constant err-insufficient-funds (err u106))
 (define-constant err-session-expired (err u107))
+(define-constant err-invalid-rating (err u108))
+(define-constant err-already-rated (err u109))
+(define-constant err-not-completed (err u110))
 
 (define-data-var next-tutor-id uint u1)
 (define-data-var next-session-id uint u1)
@@ -56,6 +59,16 @@
 (define-map tutor-sessions
   { tutor-id: uint, session-id: uint }
   { active: bool }
+)
+
+(define-map session-ratings
+  { session-id: uint }
+  { rating: uint, rated-at: uint }
+)
+
+(define-map tutor-rating-totals
+  { tutor-id: uint }
+  { total-rating-points: uint, total-ratings: uint }
 )
 
 (define-data-var total-tutors uint u0)
@@ -296,4 +309,67 @@
 
 (define-read-only (get-escrow-amount (session-id uint))
   (map-get? escrow { session-id: session-id })
+)
+
+(define-public (rate-tutor (session-id uint) (rating uint))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (existing-rating (map-get? session-ratings { session-id: session-id }))
+      (tutor-id (get tutor-id session-data))
+      (current-totals (default-to 
+        { total-rating-points: u0, total-ratings: u0 }
+        (map-get? tutor-rating-totals { tutor-id: tutor-id })
+      ))
+    )
+    (asserts! (is-eq tx-sender (get student session-data)) err-unauthorized)
+    (asserts! (is-eq (get status session-data) "completed") err-not-completed)
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+    (asserts! (is-none existing-rating) err-already-rated)
+    (map-set session-ratings
+      { session-id: session-id }
+      { rating: rating, rated-at: stacks-block-height }
+    )
+    (let
+      (
+        (new-total-points (+ (get total-rating-points current-totals) rating))
+        (new-total-ratings (+ (get total-ratings current-totals) u1))
+        (new-average (/ (* new-total-points u100) new-total-ratings))
+      )
+      (map-set tutor-rating-totals
+        { tutor-id: tutor-id }
+        { total-rating-points: new-total-points, total-ratings: new-total-ratings }
+      )
+      (let
+        (
+          (tutor-data (unwrap! (map-get? tutors { tutor-id: tutor-id }) err-not-found))
+        )
+        (map-set tutors
+          { tutor-id: tutor-id }
+          (merge tutor-data { rating: new-average })
+        )
+        (ok new-average)
+      )
+    )
+  )
+)
+
+(define-read-only (get-session-rating (session-id uint))
+  (map-get? session-ratings { session-id: session-id })
+)
+
+(define-read-only (get-tutor-rating-details (tutor-id uint))
+  (map-get? tutor-rating-totals { tutor-id: tutor-id })
+)
+
+(define-read-only (can-rate-session (session-id uint) (student principal))
+  (match (map-get? sessions { session-id: session-id })
+    session-data
+      (and 
+        (is-eq student (get student session-data))
+        (is-eq (get status session-data) "completed")
+        (is-none (map-get? session-ratings { session-id: session-id }))
+      )
+    false
+  )
 )
