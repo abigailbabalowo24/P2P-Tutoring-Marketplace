@@ -1,0 +1,375 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-unauthorized (err u102))
+(define-constant err-invalid-amount (err u103))
+(define-constant err-already-exists (err u104))
+(define-constant err-invalid-status (err u105))
+(define-constant err-insufficient-funds (err u106))
+(define-constant err-session-expired (err u107))
+(define-constant err-invalid-rating (err u108))
+(define-constant err-already-rated (err u109))
+(define-constant err-not-completed (err u110))
+
+(define-data-var next-tutor-id uint u1)
+(define-data-var next-session-id uint u1)
+(define-data-var platform-fee-rate uint u250)
+
+(define-map tutors
+  { tutor-id: uint }
+  {
+    tutor: principal,
+    subject: (string-ascii 50),
+    hourly-rate: uint,
+    available: bool,
+    total-sessions: uint,
+    rating: uint
+  }
+)
+
+(define-map tutor-by-principal
+  { tutor: principal }
+  { tutor-id: uint }
+)
+
+(define-map sessions
+  { session-id: uint }
+  {
+    tutor-id: uint,
+    student: principal,
+    amount: uint,
+    duration-hours: uint,
+    status: (string-ascii 20),
+    created-at: uint,
+    completed-at: (optional uint),
+    expires-at: uint
+  }
+)
+
+(define-map escrow
+  { session-id: uint }
+  { amount: uint }
+)
+
+(define-map student-sessions
+  { student: principal, session-id: uint }
+  { active: bool }
+)
+
+(define-map tutor-sessions
+  { tutor-id: uint, session-id: uint }
+  { active: bool }
+)
+
+(define-map session-ratings
+  { session-id: uint }
+  { rating: uint, rated-at: uint }
+)
+
+(define-map tutor-rating-totals
+  { tutor-id: uint }
+  { total-rating-points: uint, total-ratings: uint }
+)
+
+(define-data-var total-tutors uint u0)
+(define-data-var total-sessions uint u0)
+(define-data-var platform-earnings uint u0)
+
+(define-public (register-tutor (subject (string-ascii 50)) (hourly-rate uint))
+  (let
+    (
+      (tutor-id (var-get next-tutor-id))
+      (existing-tutor (map-get? tutor-by-principal { tutor: tx-sender }))
+    )
+    (asserts! (is-none existing-tutor) err-already-exists)
+    (asserts! (> hourly-rate u0) err-invalid-amount)
+    (map-set tutors
+      { tutor-id: tutor-id }
+      {
+        tutor: tx-sender,
+        subject: subject,
+        hourly-rate: hourly-rate,
+        available: true,
+        total-sessions: u0,
+        rating: u0
+      }
+    )
+    (map-set tutor-by-principal
+      { tutor: tx-sender }
+      { tutor-id: tutor-id }
+    )
+    (var-set next-tutor-id (+ tutor-id u1))
+    (var-set total-tutors (+ (var-get total-tutors) u1))
+    (ok tutor-id)
+  )
+)
+
+(define-public (update-availability (available bool))
+  (let
+    (
+      (tutor-data (map-get? tutor-by-principal { tutor: tx-sender }))
+    )
+    (asserts! (is-some tutor-data) err-not-found)
+    (let
+      (
+        (tutor-id (get tutor-id (unwrap! tutor-data err-not-found)))
+        (current-tutor (unwrap! (map-get? tutors { tutor-id: tutor-id }) err-not-found))
+      )
+      (map-set tutors
+        { tutor-id: tutor-id }
+        (merge current-tutor { available: available })
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (book-session (tutor-id uint) (duration-hours uint))
+  (let
+    (
+      (tutor-data (unwrap! (map-get? tutors { tutor-id: tutor-id }) err-not-found))
+      (session-id (var-get next-session-id))
+      (total-amount (* (get hourly-rate tutor-data) duration-hours))
+      (current-block stacks-block-height)
+      (expires-at (+ current-block u144))
+    )
+    (asserts! (get available tutor-data) err-invalid-status)
+    (asserts! (> duration-hours u0) err-invalid-amount)
+    (asserts! (not (is-eq tx-sender (get tutor tutor-data))) err-unauthorized)
+    (try! (stx-transfer? total-amount tx-sender (as-contract tx-sender)))
+    (map-set sessions
+      { session-id: session-id }
+      {
+        tutor-id: tutor-id,
+        student: tx-sender,
+        amount: total-amount,
+        duration-hours: duration-hours,
+        status: "booked",
+        created-at: current-block,
+        completed-at: none,
+        expires-at: expires-at
+      }
+    )
+    (map-set escrow
+      { session-id: session-id }
+      { amount: total-amount }
+    )
+    (map-set student-sessions
+      { student: tx-sender, session-id: session-id }
+      { active: true }
+    )
+    (map-set tutor-sessions
+      { tutor-id: tutor-id, session-id: session-id }
+      { active: true }
+    )
+    (var-set next-session-id (+ session-id u1))
+    (var-set total-sessions (+ (var-get total-sessions) u1))
+    (ok session-id)
+  )
+)
+(define-public (start-session (session-id uint))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (tutor-data (unwrap! (map-get? tutors { tutor-id: (get tutor-id session-data) }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get tutor tutor-data)) err-unauthorized)
+    (asserts! (is-eq (get status session-data) "booked") err-invalid-status)
+    (asserts! (< stacks-block-height (get expires-at session-data)) err-session-expired)
+    (map-set sessions
+      { session-id: session-id }
+      (merge session-data { status: "in-progress" })
+    )
+    (ok true)
+  )
+)
+
+(define-public (complete-session (session-id uint))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (escrow-data (unwrap! (map-get? escrow { session-id: session-id }) err-not-found))
+      (tutor-data (unwrap! (map-get? tutors { tutor-id: (get tutor-id session-data) }) err-not-found))
+      (platform-fee (/ (* (get amount escrow-data) (var-get platform-fee-rate)) u10000))
+      (tutor-payment (- (get amount escrow-data) platform-fee))
+    )
+    (asserts! (is-eq tx-sender (get student session-data)) err-unauthorized)
+    (asserts! (is-eq (get status session-data) "in-progress") err-invalid-status)
+    (try! (as-contract (stx-transfer? tutor-payment tx-sender (get tutor tutor-data))))
+    (map-set sessions
+      { session-id: session-id }
+      (merge session-data { 
+        status: "completed",
+        completed-at: (some stacks-block-height)
+      })
+    )
+    (map-delete escrow { session-id: session-id })
+    (map-set tutors
+      { tutor-id: (get tutor-id session-data) }
+      (merge tutor-data { 
+        total-sessions: (+ (get total-sessions tutor-data) u1)
+      })
+    )
+    (var-set platform-earnings (+ (var-get platform-earnings) platform-fee))
+    (ok true)
+  )
+)
+(define-public (cancel-session (session-id uint))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (escrow-data (unwrap! (map-get? escrow { session-id: session-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get student session-data)) err-unauthorized)
+    (asserts! (is-eq (get status session-data) "booked") err-invalid-status)
+    (try! (as-contract (stx-transfer? (get amount escrow-data) tx-sender (get student session-data))))
+    (map-set sessions
+      { session-id: session-id }
+      (merge session-data { status: "cancelled" })
+    )
+    (map-delete escrow { session-id: session-id })
+    (ok true)
+  )
+)
+
+(define-public (refund-expired-session (session-id uint))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (escrow-data (unwrap! (map-get? escrow { session-id: session-id }) err-not-found))
+    )
+    (asserts! (>= stacks-block-height (get expires-at session-data)) err-invalid-status)
+    (asserts! (is-eq (get status session-data) "booked") err-invalid-status)
+    (try! (as-contract (stx-transfer? (get amount escrow-data) tx-sender (get student session-data))))
+    (map-set sessions
+      { session-id: session-id }
+      (merge session-data { status: "expired" })
+    )
+    (map-delete escrow { session-id: session-id })
+    (ok true)
+  )
+)
+
+(define-public (update-hourly-rate (new-rate uint))
+  (let
+    (
+      (tutor-data (map-get? tutor-by-principal { tutor: tx-sender }))
+    )
+    (asserts! (is-some tutor-data) err-not-found)
+    (asserts! (> new-rate u0) err-invalid-amount)
+    (let
+      (
+        (tutor-id (get tutor-id (unwrap! tutor-data err-not-found)))
+        (current-tutor (unwrap! (map-get? tutors { tutor-id: tutor-id }) err-not-found))
+      )
+      (map-set tutors
+        { tutor-id: tutor-id }
+        (merge current-tutor { hourly-rate: new-rate })
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (withdraw-platform-earnings)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (let
+      (
+        (earnings (var-get platform-earnings))
+      )
+      (asserts! (> earnings u0) err-insufficient-funds)
+      (try! (as-contract (stx-transfer? earnings tx-sender contract-owner)))
+      (var-set platform-earnings u0)
+      (ok earnings)
+    )
+  )
+)
+
+(define-read-only (get-tutor (tutor-id uint))
+  (map-get? tutors { tutor-id: tutor-id })
+)
+
+(define-read-only (get-session (session-id uint))
+  (map-get? sessions { session-id: session-id })
+)
+
+(define-read-only (get-tutor-by-principal (tutor principal))
+  (map-get? tutor-by-principal { tutor: tutor })
+)
+
+(define-read-only (get-platform-stats)
+  {
+    total-tutors: (var-get total-tutors),
+    total-sessions: (var-get total-sessions),
+    platform-earnings: (var-get platform-earnings),
+    platform-fee-rate: (var-get platform-fee-rate)
+  }
+)
+
+(define-read-only (get-escrow-amount (session-id uint))
+  (map-get? escrow { session-id: session-id })
+)
+
+(define-public (rate-tutor (session-id uint) (rating uint))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (existing-rating (map-get? session-ratings { session-id: session-id }))
+      (tutor-id (get tutor-id session-data))
+      (current-totals (default-to 
+        { total-rating-points: u0, total-ratings: u0 }
+        (map-get? tutor-rating-totals { tutor-id: tutor-id })
+      ))
+    )
+    (asserts! (is-eq tx-sender (get student session-data)) err-unauthorized)
+    (asserts! (is-eq (get status session-data) "completed") err-not-completed)
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+    (asserts! (is-none existing-rating) err-already-rated)
+    (map-set session-ratings
+      { session-id: session-id }
+      { rating: rating, rated-at: stacks-block-height }
+    )
+    (let
+      (
+        (new-total-points (+ (get total-rating-points current-totals) rating))
+        (new-total-ratings (+ (get total-ratings current-totals) u1))
+        (new-average (/ (* new-total-points u100) new-total-ratings))
+      )
+      (map-set tutor-rating-totals
+        { tutor-id: tutor-id }
+        { total-rating-points: new-total-points, total-ratings: new-total-ratings }
+      )
+      (let
+        (
+          (tutor-data (unwrap! (map-get? tutors { tutor-id: tutor-id }) err-not-found))
+        )
+        (map-set tutors
+          { tutor-id: tutor-id }
+          (merge tutor-data { rating: new-average })
+        )
+        (ok new-average)
+      )
+    )
+  )
+)
+
+(define-read-only (get-session-rating (session-id uint))
+  (map-get? session-ratings { session-id: session-id })
+)
+
+(define-read-only (get-tutor-rating-details (tutor-id uint))
+  (map-get? tutor-rating-totals { tutor-id: tutor-id })
+)
+
+(define-read-only (can-rate-session (session-id uint) (student principal))
+  (match (map-get? sessions { session-id: session-id })
+    session-data
+      (and 
+        (is-eq student (get student session-data))
+        (is-eq (get status session-data) "completed")
+        (is-none (map-get? session-ratings { session-id: session-id }))
+      )
+    false
+  )
+)
