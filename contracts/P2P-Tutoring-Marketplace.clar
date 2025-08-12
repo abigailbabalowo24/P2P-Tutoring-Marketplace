@@ -15,6 +15,15 @@
 (define-data-var next-session-id uint u1)
 (define-data-var platform-fee-rate uint u250)
 
+(define-constant err-badge-not-found (err u201))
+(define-constant err-cannot-verify-self (err u202))
+(define-constant err-already-verified (err u203))
+(define-constant err-verification-expired (err u204))
+(define-constant err-insufficient-verifications (err u205))
+
+(define-data-var next-verification-id uint u1)
+(define-data-var min-verifications-required uint u3)
+
 (define-map tutors
   { tutor-id: uint }
   {
@@ -371,5 +380,113 @@
         (is-none (map-get? session-ratings { session-id: session-id }))
       )
     false
+  )
+)
+
+
+(define-map skill-badges
+  { tutor-id: uint, skill: (string-ascii 30) }
+  { verified: bool, verification-count: uint, earned-at: uint }
+)
+
+(define-map verification-requests
+  { verification-id: uint }
+  { 
+    requester-tutor-id: uint,
+    skill: (string-ascii 30),
+    expires-at: uint,
+    verifications-received: uint
+  }
+)
+
+(define-map verification-votes
+  { verification-id: uint, verifier-tutor-id: uint }
+  { approved: bool, voted-at: uint }
+)
+
+(define-public (request-skill-verification (skill (string-ascii 30)))
+  (let
+    (
+      (tutor-data (unwrap! (map-get? tutor-by-principal { tutor: tx-sender }) err-not-found))
+      (tutor-id (get tutor-id tutor-data))
+      (verification-id (var-get next-verification-id))
+      (expires-at (+ stacks-block-height u1008))
+    )
+    (asserts! (is-none (map-get? skill-badges { tutor-id: tutor-id, skill: skill })) err-already-verified)
+    (map-set verification-requests
+      { verification-id: verification-id }
+      {
+        requester-tutor-id: tutor-id,
+        skill: skill,
+        expires-at: expires-at,
+        verifications-received: u0
+      }
+    )
+    (var-set next-verification-id (+ verification-id u1))
+    (ok verification-id)
+  )
+)
+
+(define-public (verify-skill (verification-id uint) (approved bool))
+  (let
+    (
+      (verifier-data (unwrap! (map-get? tutor-by-principal { tutor: tx-sender }) err-not-found))
+      (verifier-tutor-id (get tutor-id verifier-data))
+      (request-data (unwrap! (map-get? verification-requests { verification-id: verification-id }) err-not-found))
+      (existing-vote (map-get? verification-votes { verification-id: verification-id, verifier-tutor-id: verifier-tutor-id }))
+    )
+    (asserts! (< stacks-block-height (get expires-at request-data)) err-verification-expired)
+    (asserts! (not (is-eq verifier-tutor-id (get requester-tutor-id request-data))) err-cannot-verify-self)
+    (asserts! (is-none existing-vote) err-already-exists)
+    (map-set verification-votes
+      { verification-id: verification-id, verifier-tutor-id: verifier-tutor-id }
+      { approved: approved, voted-at: stacks-block-height }
+    )
+    (if approved
+      (let
+        (
+          (new-count (+ (get verifications-received request-data) u1))
+        )
+        (map-set verification-requests
+          { verification-id: verification-id }
+          (merge request-data { verifications-received: new-count })
+        )
+        (if (>= new-count (var-get min-verifications-required))
+          (map-set skill-badges
+            { tutor-id: (get requester-tutor-id request-data), skill: (get skill request-data) }
+            { verified: true, verification-count: new-count, earned-at: stacks-block-height }
+          )
+          false
+        )
+      )
+      false
+    )
+    (ok approved)
+  )
+)
+
+(define-read-only (get-tutor-badges (tutor-id uint))
+  (ok tutor-id)
+)
+
+(define-read-only (has-skill-badge (tutor-id uint) (skill (string-ascii 30)))
+  (default-to false
+    (get verified (map-get? skill-badges { tutor-id: tutor-id, skill: skill }))
+  )
+)
+
+(define-read-only (get-verification-request (verification-id uint))
+  (map-get? verification-requests { verification-id: verification-id })
+)
+
+(define-read-only (get-verification-status (verification-id uint))
+  (match (map-get? verification-requests { verification-id: verification-id })
+    request-data
+      {
+        active: (< stacks-block-height (get expires-at request-data)),
+        progress: (get verifications-received request-data),
+        required: (var-get min-verifications-required)
+      }
+    { active: false, progress: u0, required: u0 }
   )
 )
