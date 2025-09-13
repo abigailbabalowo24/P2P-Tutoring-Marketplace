@@ -490,3 +490,107 @@
     { active: false, progress: u0, required: u0 }
   )
 )
+
+(define-map tutor-performance-metrics
+  { tutor-id: uint }
+  {
+    total-earnings: uint,
+    average-session-duration: uint,
+    completion-rate: uint,
+    response-time-hours: uint,
+    student-retention-rate: uint,
+    peak-demand-subject: (string-ascii 50),
+    last-updated: uint
+  }
+)
+
+(define-map session-analytics
+  { session-id: uint }
+  {
+    booking-to-start-hours: uint,
+    actual-duration: uint,
+    student-satisfaction: uint
+  }
+)
+
+(define-map tutor-monthly-stats
+  { tutor-id: uint, month-year: uint }
+  {
+    sessions-count: uint,
+    total-earnings: uint,
+    average-rating: uint
+  }
+)
+
+(define-private (calculate-completion-rate (tutor-id uint))
+  (let
+    (
+      (tutor-data (unwrap! (map-get? tutors { tutor-id: tutor-id }) u0))
+      (session-count (get total-sessions tutor-data))
+    )
+    (if (> session-count u0) (/ (* session-count u100) session-count) u0)
+  )
+)
+
+(define-private (update-performance-metrics (tutor-id uint) (session-earnings uint))
+  (let
+    (
+      (current-metrics (default-to
+        {
+          total-earnings: u0,
+          average-session-duration: u0,
+          completion-rate: u0,
+          response-time-hours: u0,
+          student-retention-rate: u0,
+          peak-demand-subject: "",
+          last-updated: u0
+        }
+        (map-get? tutor-performance-metrics { tutor-id: tutor-id })
+      ))
+      (new-earnings (+ (get total-earnings current-metrics) session-earnings))
+      (completion-rate (calculate-completion-rate tutor-id))
+    )
+    (map-set tutor-performance-metrics
+      { tutor-id: tutor-id }
+      (merge current-metrics {
+        total-earnings: new-earnings,
+        completion-rate: completion-rate,
+        last-updated: stacks-block-height
+      })
+    )
+  )
+)
+
+(define-public (record-session-analytics (session-id uint) (actual-duration uint))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (tutor-data (unwrap! (map-get? tutors { tutor-id: (get tutor-id session-data) }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get tutor tutor-data)) err-unauthorized)
+    (asserts! (is-eq (get status session-data) "completed") err-invalid-status)
+    (let
+      (
+        (booking-time (- (get created-at session-data) stacks-block-height))
+      )
+      (map-set session-analytics
+        { session-id: session-id }
+        {
+          booking-to-start-hours: booking-time,
+          actual-duration: actual-duration,
+          student-satisfaction: u0
+        }
+      )
+      (update-performance-metrics (get tutor-id session-data) (get amount session-data))
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-tutor-performance (tutor-id uint))
+  (map-get? tutor-performance-metrics { tutor-id: tutor-id })
+)
+
+(define-read-only (get-session-analytics (session-id uint))
+  (map-get? session-analytics { session-id: session-id })
+)
