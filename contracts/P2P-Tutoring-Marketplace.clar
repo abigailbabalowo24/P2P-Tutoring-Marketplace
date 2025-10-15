@@ -21,6 +21,17 @@
 (define-constant err-verification-expired (err u204))
 (define-constant err-insufficient-verifications (err u205))
 
+(define-constant err-dispute-exists (err u301))
+(define-constant err-dispute-not-found (err u302))
+(define-constant err-already-voted (err u303))
+(define-constant err-dispute-window-closed (err u304))
+(define-constant err-not-jury-eligible (err u305))
+(define-constant err-dispute-active (err u306))
+
+(define-data-var next-dispute-id uint u1)
+(define-data-var jury-size-required uint u5)
+(define-data-var dispute-window-blocks uint u720)
+
 (define-data-var next-verification-id uint u1)
 (define-data-var min-verifications-required uint u3)
 
@@ -593,4 +604,127 @@
 
 (define-read-only (get-session-analytics (session-id uint))
   (map-get? session-analytics { session-id: session-id })
+)
+
+
+(define-map session-disputes
+  { session-id: uint }
+  {
+    dispute-id: uint,
+    raised-by: principal,
+    reason: (string-ascii 100),
+    created-at: uint,
+    status: (string-ascii 20),
+    votes-for-tutor: uint,
+    votes-for-student: uint,
+    resolved-at: (optional uint)
+  }
+)
+
+(define-map dispute-votes
+  { dispute-id: uint, juror-tutor-id: uint }
+  { vote-for-tutor: bool, voted-at: uint }
+)
+
+(define-public (raise-dispute (session-id uint) (reason (string-ascii 100)))
+  (let
+    (
+      (session-data (unwrap! (map-get? sessions { session-id: session-id }) err-not-found))
+      (tutor-data (unwrap! (map-get? tutors { tutor-id: (get tutor-id session-data) }) err-not-found))
+      (dispute-id (var-get next-dispute-id))
+      (completed-at (unwrap! (get completed-at session-data) err-not-completed))
+    )
+    (asserts! (is-eq tx-sender (get tutor tutor-data)) err-unauthorized)
+    (asserts! (<= (- stacks-block-height completed-at) (var-get dispute-window-blocks)) err-dispute-window-closed)
+    (asserts! (is-none (map-get? session-disputes { session-id: session-id })) err-dispute-exists)
+    (map-set session-disputes
+      { session-id: session-id }
+      {
+        dispute-id: dispute-id,
+        raised-by: tx-sender,
+        reason: reason,
+        created-at: stacks-block-height,
+        status: "open",
+        votes-for-tutor: u0,
+        votes-for-student: u0,
+        resolved-at: none
+      }
+    )
+    (var-set next-dispute-id (+ dispute-id u1))
+    (ok dispute-id)
+  )
+)
+
+(define-public (vote-on-dispute (session-id uint) (vote-for-tutor bool))
+  (let
+    (
+      (dispute-data (unwrap! (map-get? session-disputes { session-id: session-id }) err-dispute-not-found))
+      (juror-data (unwrap! (map-get? tutor-by-principal { tutor: tx-sender }) err-not-found))
+      (juror-id (get tutor-id juror-data))
+      (juror-profile (unwrap! (map-get? tutors { tutor-id: juror-id }) err-not-found))
+      (existing-vote (map-get? dispute-votes { dispute-id: (get dispute-id dispute-data), juror-tutor-id: juror-id }))
+    )
+    (asserts! (>= (get total-sessions juror-profile) u5) err-not-jury-eligible)
+    (asserts! (is-eq (get status dispute-data) "open") err-invalid-status)
+    (asserts! (is-none existing-vote) err-already-voted)
+    (map-set dispute-votes
+      { dispute-id: (get dispute-id dispute-data), juror-tutor-id: juror-id }
+      { vote-for-tutor: vote-for-tutor, voted-at: stacks-block-height }
+    )
+    (let
+      (
+        (new-tutor-votes (if vote-for-tutor (+ (get votes-for-tutor dispute-data) u1) (get votes-for-tutor dispute-data)))
+        (new-student-votes (if vote-for-tutor (get votes-for-student dispute-data) (+ (get votes-for-student dispute-data) u1)))
+      )
+      (map-set session-disputes
+        { session-id: session-id }
+        (merge dispute-data { votes-for-tutor: new-tutor-votes, votes-for-student: new-student-votes })
+      )
+      (if (>= (+ new-tutor-votes new-student-votes) (var-get jury-size-required))
+        (resolve-dispute-internal session-id)
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-private (resolve-dispute-internal (session-id uint))
+  (let
+    (
+      (dispute-data (unwrap! (map-get? session-disputes { session-id: session-id }) err-dispute-not-found))
+    )
+    (map-set session-disputes
+      { session-id: session-id }
+      (merge dispute-data {
+        status: (if (> (get votes-for-tutor dispute-data) (get votes-for-student dispute-data)) "tutor-wins" "student-wins"),
+        resolved-at: (some stacks-block-height)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-dispute (session-id uint))
+  (map-get? session-disputes { session-id: session-id })
+)
+
+(define-read-only (can-vote-on-dispute (session-id uint) (juror principal))
+  (match (map-get? tutor-by-principal { tutor: juror })
+    juror-data
+      (match (map-get? tutors { tutor-id: (get tutor-id juror-data) })
+        tutor-profile
+          (and
+            (>= (get total-sessions tutor-profile) u5)
+            (match (map-get? session-disputes { session-id: session-id })
+              dispute (and
+                (is-eq (get status dispute) "open")
+                (is-none (map-get? dispute-votes { dispute-id: (get dispute-id dispute), juror-tutor-id: (get tutor-id juror-data) }))
+              )
+              false
+            )
+          )
+        false
+      )
+    false
+  )
 )
