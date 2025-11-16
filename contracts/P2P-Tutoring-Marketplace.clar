@@ -28,6 +28,12 @@
 (define-constant err-not-jury-eligible (err u305))
 (define-constant err-dispute-active (err u306))
 
+(define-constant err-invalid-tier (err u401))
+(define-constant err-no-subscription (err u402))
+(define-constant err-no-sessions-left (err u403))
+
+(define-data-var next-subscription-id uint u1)
+
 (define-data-var next-dispute-id uint u1)
 (define-data-var jury-size-required uint u5)
 (define-data-var dispute-window-blocks uint u720)
@@ -727,4 +733,117 @@
       )
     false
   )
+)
+
+(define-map subscription-tiers
+  { tier-name: (string-ascii 10) }
+  { sessions-included: uint, discount-percent: uint }
+)
+
+(define-map tutor-subscriptions
+  { tutor-id: uint, tier-name: (string-ascii 10) }
+  { active: bool, price-per-tier: uint }
+)
+
+(define-map student-subscriptions
+  { subscription-id: uint }
+  { 
+    student: principal,
+    tutor-id: uint,
+    tier-name: (string-ascii 10),
+    sessions-remaining: uint,
+    purchased-at: uint,
+    expires-at: uint
+  }
+)
+
+(map-set subscription-tiers { tier-name: "bronze" } { sessions-included: u5, discount-percent: u5 })
+(map-set subscription-tiers { tier-name: "silver" } { sessions-included: u10, discount-percent: u10 })
+(map-set subscription-tiers { tier-name: "gold" } { sessions-included: u20, discount-percent: u15 })
+
+(define-public (enable-subscription-tier (tier-name (string-ascii 10)))
+  (let
+    (
+      (tutor-data (unwrap! (map-get? tutor-by-principal { tutor: tx-sender }) err-not-found))
+      (tutor-id (get tutor-id tutor-data))
+      (tutor-profile (unwrap! (map-get? tutors { tutor-id: tutor-id }) err-not-found))
+      (tier-info (unwrap! (map-get? subscription-tiers { tier-name: tier-name }) err-invalid-tier))
+      (sessions-included (get sessions-included tier-info))
+      (discount (get discount-percent tier-info))
+      (hourly-rate (get hourly-rate tutor-profile))
+      (full-price (* hourly-rate sessions-included))
+      (discounted-price (- full-price (/ (* full-price discount) u100)))
+    )
+    (map-set tutor-subscriptions
+      { tutor-id: tutor-id, tier-name: tier-name }
+      { active: true, price-per-tier: discounted-price }
+    )
+    (ok discounted-price)
+  )
+)
+
+(define-public (purchase-subscription (tutor-id uint) (tier-name (string-ascii 10)))
+  (let
+    (
+      (tier-data (unwrap! (map-get? tutor-subscriptions { tutor-id: tutor-id, tier-name: tier-name }) err-invalid-tier))
+      (tier-info (unwrap! (map-get? subscription-tiers { tier-name: tier-name }) err-invalid-tier))
+      (subscription-id (var-get next-subscription-id))
+      (price (get price-per-tier tier-data))
+    )
+    (asserts! (get active tier-data) err-invalid-tier)
+    (try! (stx-transfer? price tx-sender (as-contract tx-sender)))
+    (map-set student-subscriptions
+      { subscription-id: subscription-id }
+      {
+        student: tx-sender,
+        tutor-id: tutor-id,
+        tier-name: tier-name,
+        sessions-remaining: (get sessions-included tier-info),
+        purchased-at: stacks-block-height,
+        expires-at: (+ stacks-block-height u52560)
+      }
+    )
+    (var-set next-subscription-id (+ subscription-id u1))
+    (ok subscription-id)
+  )
+)
+
+(define-public (redeem-subscription-session (subscription-id uint) (duration-hours uint))
+  (let
+    (
+      (sub-data (unwrap! (map-get? student-subscriptions { subscription-id: subscription-id }) err-no-subscription))
+      (session-id (var-get next-session-id))
+      (tutor-profile (unwrap! (map-get? tutors { tutor-id: (get tutor-id sub-data) }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get student sub-data)) err-unauthorized)
+    (asserts! (> (get sessions-remaining sub-data) u0) err-no-sessions-left)
+    (asserts! (< stacks-block-height (get expires-at sub-data)) err-session-expired)
+    (map-set student-subscriptions
+      { subscription-id: subscription-id }
+      (merge sub-data { sessions-remaining: (- (get sessions-remaining sub-data) u1) })
+    )
+    (map-set sessions
+      { session-id: session-id }
+      {
+        tutor-id: (get tutor-id sub-data),
+        student: tx-sender,
+        amount: u0,
+        duration-hours: duration-hours,
+        status: "booked",
+        created-at: stacks-block-height,
+        completed-at: none,
+        expires-at: (+ stacks-block-height u144)
+      }
+    )
+    (var-set next-session-id (+ session-id u1))
+    (ok session-id)
+  )
+)
+
+(define-read-only (get-subscription (subscription-id uint))
+  (map-get? student-subscriptions { subscription-id: subscription-id })
+)
+
+(define-read-only (get-tier-pricing (tutor-id uint) (tier-name (string-ascii 10)))
+  (map-get? tutor-subscriptions { tutor-id: tutor-id, tier-name: tier-name })
 )
